@@ -48,6 +48,7 @@ class DetectorConfig:
     min_radius_px: float = 8.0
     max_radius_px: float = 120.0
     # Canny edge circle refinement
+    edge_mode: str = "chroma"  # "chroma" (shadow-invariant LAB a/b) or "gray"
     roi_pad_px: int = 12
     edge_band_px: int = 7
     min_edge_points: int = 18
@@ -173,9 +174,17 @@ def detect_oranges_2d(
     bgr_eq, hsv_eq, lab_eq = _normalize_illumination(bgr, cfg)
     mask = _orange_mask(hsv_eq, lab_eq, cfg)
 
-    gray = cv2.cvtColor(bgr_eq, cv2.COLOR_BGR2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 1.2)
-    edges_full = np.zeros_like(gray)
+    if cfg.edge_mode == "chroma":
+        # Shadow-invariant chrominance map: shadows alter L, not LAB (a, b) chrominance.
+        _, a_ch, b_ch = cv2.split(lab_eq)
+        edge_src = cv2.addWeighted(a_ch, 0.6, b_ch, 0.4, 0)
+    elif cfg.edge_mode == "gray":
+        edge_src = cv2.cvtColor(bgr_eq, cv2.COLOR_BGR2GRAY)
+    else:
+        raise ValueError(f"Unsupported edge_mode={cfg.edge_mode!r}; expected 'chroma' or 'gray'")
+
+    blur = cv2.GaussianBlur(edge_src, (5, 5), 1.2)
+    edges_full = np.zeros_like(edge_src)
 
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     detections: list[OrangeDetection2D] = []
@@ -202,10 +211,16 @@ def detect_oranges_2d(
         y1 = min(h_img, y + bh + cfg.roi_pad_px)
 
         roi_blur = blur[y0:y1, x0:x1]
-        # Auto-scaled Canny thresholds around ROI median intensity
-        med = float(np.median(roi_blur))
-        lo = max(15, int(0.45 * med))
-        hi = max(lo + 25, int(1.15 * med))
+        if cfg.edge_mode == "chroma":
+            # Chrominance gradient across orange-vs-background boundary is sharp and shadow-free
+            span = max(20.0, float(np.percentile(roi_blur, 98) - np.percentile(roi_blur, 5)))
+            lo = max(12, int(0.28 * span))
+            hi = max(lo + 20, int(0.75 * span))
+        else:
+            # Auto-scaled Canny thresholds around ROI median intensity
+            med = float(np.median(roi_blur))
+            lo = max(15, int(0.45 * med))
+            hi = max(lo + 25, int(1.15 * med))
         roi_edges = cv2.Canny(roi_blur, lo, hi)
 
         # Restrict edges to a narrow band around the color contour perimeter

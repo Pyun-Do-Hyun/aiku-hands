@@ -63,6 +63,8 @@ def main() -> int:
     ap.add_argument("--rotate", type=int, default=180, choices=[0, 180], help="Camera mount rotation (deg)")
     ap.add_argument("--hfov", type=float, default=85.0, help="Horizontal FOV per eye (deg)")
     ap.add_argument("--baseline", type=float, default=0.063, help="Stereo baseline in meters (ZED-M = 0.063)")
+    ap.add_argument("--edge-mode", default="chroma", choices=["chroma", "gray"],
+                    help="Edge source: chroma (shadow-invariant LAB a/b) or gray")
     ap.add_argument("--brightness", type=float, default=1.0, help="Optional synthetic brightness multiplier")
     ap.add_argument("--out", type=Path, default=None, help="Output path for annotated debug JPG/PNG")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON path for 3D detections")
@@ -79,7 +81,7 @@ def main() -> int:
         frame = np.clip(frame.astype(np.float32) * a.brightness, 0, 255).astype(np.uint8)
 
     stereo_cfg = ZedStereoConfig(baseline_m=a.baseline, hfov_deg=a.hfov, rotate_deg=a.rotate)
-    det_cfg = DetectorConfig()
+    det_cfg = DetectorConfig(edge_mode=a.edge_mode)
     matches, debug = detect_oranges_stereo_3d(frame, stereo_cfg=stereo_cfg, det_cfg=det_cfg)
 
     print(
