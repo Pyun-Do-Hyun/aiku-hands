@@ -214,7 +214,7 @@ def main() -> int:
         print(f"[Stage 2] Grasp IK     : err={ik_grasp.pos_err_m*1000:.2f}mm tilt={ik_grasp.tilt_deg:.1f}deg units={np.round(ik_grasp.units, 1).tolist()}")
         print(f"[Stage 2] Lift IK      : err={ik_lift.pos_err_m*1000:.2f}mm tilt={ik_lift.tilt_deg:.1f}deg")
 
-        if not (ik_pre.converged and ik_grasp.converged):
+        if ik_pre.pos_err_m > 0.025 or ik_grasp.pos_err_m > 0.012:
             print("ERROR: IK가 수렴하지 않았습니다 (작업 반경 밖). 안전을 위해 중단합니다.")
             return 1
 
