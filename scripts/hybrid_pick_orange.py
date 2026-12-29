@@ -47,8 +47,9 @@ JOINT_KEYS = [
     "gripper.pos",
 ]
 
-# Safe folded rest pose (clear of ZED-M view)
+# Safe folded rest pose (clear of ZED-M view) and high transit pose (~18 cm above desk)
 REST_POSE = np.array([27.3, -95.0, 92.0, 65.0, 0.0, 50.0], dtype=np.float64)
+HIGH_TRANSIT_POSE = np.array([0.0, -35.0, 20.0, 75.0, 0.0, 65.0], dtype=np.float64)
 
 
 def _connect_follower(port: str, robot_id: str, live: bool):
@@ -149,9 +150,9 @@ def main() -> int:
         help="SO-101 follower serial port",
     )
     ap.add_argument("--robot-id", default="so101_follower")
-    ap.add_argument("--pregrasp-dz", type=float, default=0.075, help="Hover height above orange (m)")
+    ap.add_argument("--pregrasp-dz", type=float, default=0.11, help="Hover height above orange (m)")
     ap.add_argument("--grasp-dz", type=float, default=-0.008, help="Grasp height offset relative to orange center (m)")
-    ap.add_argument("--lift-dz", type=float, default=0.09, help="Lift height after grasp (m)")
+    ap.add_argument("--lift-dz", type=float, default=0.12, help="Lift height after grasp (m)")
     ap.add_argument("--open-grip", type=float, default=65.0, help="Gripper open command [0..100]")
     ap.add_argument("--close-grip", type=float, default=2.0, help="Gripper close command [0..100]")
     ap.add_argument("--max-vel", type=float, default=35.0, help="Max joint speed (units/s)")
@@ -255,7 +256,13 @@ def main() -> int:
             print("취소되었습니다.")
             return 0
 
-        # Execute sequence
+        # Execute sequence: lift high first so arm never sweeps across the desk and knocks the orange
+        print("[LIVE] 0) 상공 안전 경유 자세로 먼저 상승 (책상/오렌지 충돌 방지)...")
+        transit = HIGH_TRANSIT_POSE.copy()
+        transit[0] = float(ik_pre.units[0])  # pre-align shoulder_pan toward target while high
+        transit[5] = float(args.open_grip)
+        _move_smooth(robot, transit, max_vel=args.max_vel)
+
         print("[LIVE] 1) Pre-grasp 상공 이동 (그리퍼 열기)...")
         _move_smooth(robot, np.append(ik_pre.units, args.open_grip), max_vel=args.max_vel)
 
