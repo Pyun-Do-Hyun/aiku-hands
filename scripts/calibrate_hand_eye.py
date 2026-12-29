@@ -32,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from aiku_hands.control.hand_eye import fit_rigid_transform
+from aiku_hands.control.hand_eye import fit_affine_transform, fit_rigid_transform
 from aiku_hands.control.so101_kinematics import SO101Kinematics
 from aiku_hands.perception.orange_detector import (
     DetectorConfig,
@@ -140,7 +140,9 @@ def main() -> int:
     ap.add_argument("--no-rotate180", action="store_false", dest="rotate180")
     ap.add_argument("--out", default="hand_eye_zed_so101.json", help="Output calibration JSON path")
     ap.add_argument("--samples", type=int, default=10, help="ZED-M frames averaged per point")
+    ap.add_argument("--mode", choices=["affine", "rigid"], default="affine", help="Transform model (default: affine)")
     args = ap.parse_args()
+    fit_fn = fit_affine_transform if args.mode == "affine" else fit_rigid_transform
 
     kin = SO101Kinematics(use_world_root=False)
     stereo_cfg = ZedStereoConfig(rotate_deg=180 if args.rotate180 else 0)
@@ -202,8 +204,8 @@ def main() -> int:
             pts_base.append(p_base)
             i += 1
 
-            if len(pts_cam) >= 3:
-                cal_tmp = fit_rigid_transform(np.asarray(pts_cam), np.asarray(pts_base))
+            if len(pts_cam) >= 4:
+                cal_tmp = fit_fn(np.asarray(pts_cam), np.asarray(pts_base))
                 print(
                     f"  [누적 {len(pts_cam)}점] 현재 RMSE = {cal_tmp.rmse_m*1000:.2f} mm "
                     f"(max = {cal_tmp.max_err_m*1000:.2f} mm)"
@@ -213,7 +215,7 @@ def main() -> int:
             print("ERROR: 최소 3점 이상 필요합니다. 저장하지 않고 종료합니다.")
             return 1
 
-        cal = fit_rigid_transform(np.asarray(pts_cam), np.asarray(pts_base))
+        cal = fit_fn(np.asarray(pts_cam), np.asarray(pts_base))
         print("\n=== 캘리브레이션 결과 ===")
         print(f"  총 {cal.n_points}점 | RMSE = {cal.rmse_m*1000:.2f} mm | Max = {cal.max_err_m*1000:.2f} mm")
         for idx, err in enumerate(cal.per_point_err_m):
