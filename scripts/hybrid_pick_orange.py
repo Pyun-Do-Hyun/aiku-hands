@@ -180,13 +180,27 @@ def main() -> int:
     ap.add_argument("--tray-radius-m", type=float, default=0.11, help="XY radius around plate center treated as already placed (m)")
     ap.add_argument("--loop", action="store_true", help="Continuously pick all remaining oranges & auto-retry dropped ones")
     ap.add_argument("--max-attempts", type=int, default=10, help="Max pick attempts in --loop mode")
+    ap.add_argument("--cube", action="store_true", help="Widen orange/red-orange color thresholds for glossy/stickered cubes")
     ap.add_argument("--live", action="store_true", help="Actually actuate motors (default: dry-run)")
     args = ap.parse_args()
 
     cal = HandEyeCalibration.load(Path(args.calib))
     kin = SO101Kinematics(use_world_root=False)
     stereo_cfg = ZedStereoConfig(rotate_deg=180)
-    det_cfg = DetectorConfig(edge_mode="chroma")
+    if args.cube:
+        det_cfg = DetectorConfig(
+            edge_mode="chroma",
+            hsv_h_min=0,
+            hsv_h_max=32,
+            hsv_s_min=55,
+            hsv_v_min=35,
+            lab_a_min=132,
+            lab_b_min=134,
+            min_area_px=120.0,
+            min_circularity=0.30,
+        )
+    else:
+        det_cfg = DetectorConfig(edge_mode="chroma")
     wrist_det = WristOrangeDetector()
 
     print(f"[calib] Loaded {args.calib} ({cal.n_points} pts, RMSE={cal.rmse_m*1000:.2f} mm)")
@@ -257,6 +271,10 @@ def main() -> int:
                 p_base[2] = float(np.clip(z_raw, args.desk_z_min, args.desk_z_max))
                 if abs(p_base[2] - z_raw) > 0.002:
                     print(f"  [Z-Clamp] 오렌지 Z 보정: {z_raw*100:+.2f}cm -> {p_base[2]*100:+.2f}cm")
+                # Ignore detections outside the robot's reachable desk workspace
+                if not (-0.25 <= p_base[0] <= 0.25 and -0.36 <= p_base[1] <= -0.08):
+                    print(f"  [Skip] 작업 공간 밖 물체 제외: base=({p_base[0]*100:+.1f}, {p_base[1]*100:+.1f}) cm")
+                    continue
                 if cal.plate_base_m is not None:
                     xy_to_plate = float(np.linalg.norm(p_base[:2] - cal.plate_base_m[:2]))
                     if xy_to_plate < args.tray_radius_m:
