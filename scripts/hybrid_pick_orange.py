@@ -146,10 +146,10 @@ def main() -> int:
     )
     ap.add_argument("--robot-id", default="so101_follower")
     ap.add_argument("--pregrasp-dz", type=float, default=0.075, help="Hover height above orange (m)")
-    ap.add_argument("--grasp-dz", type=float, default=0.005, help="Grasp height offset relative to orange center (m)")
+    ap.add_argument("--grasp-dz", type=float, default=-0.008, help="Grasp height offset relative to orange center (m)")
     ap.add_argument("--lift-dz", type=float, default=0.09, help="Lift height after grasp (m)")
     ap.add_argument("--open-grip", type=float, default=65.0, help="Gripper open command [0..100]")
-    ap.add_argument("--close-grip", type=float, default=12.0, help="Gripper close command [0..100]")
+    ap.add_argument("--close-grip", type=float, default=2.0, help="Gripper close command [0..100]")
     ap.add_argument("--max-vel", type=float, default=35.0, help="Max joint speed (units/s)")
     ap.add_argument("--use-wrist-servo", action="store_true", help="Enable Stage 3 wrist-camera XY refinement")
     ap.add_argument("--wrist-gain-m", type=float, default=0.025, help="Max XY nudge per wrist servo step (m)")
@@ -281,7 +281,12 @@ def main() -> int:
         print("[LIVE] 5) 수직 상승...")
         _move_smooth(robot, np.append(ik_lift.units, args.close_grip), max_vel=args.max_vel)
 
-        if ik_plate_hi is not None and ik_plate_lo is not None and ik_plate_hi.converged and ik_plate_lo.converged:
+        if (
+            ik_plate_hi is not None
+            and ik_plate_lo is not None
+            and ik_plate_hi.pos_err_m < 0.035
+            and ik_plate_lo.pos_err_m < 0.035
+        ):
             print("[LIVE] 6) 그릇 위로 이동 -> 내려놓기...")
             _move_smooth(robot, np.append(ik_plate_hi.units, args.close_grip), max_vel=args.max_vel)
             _move_smooth(robot, np.append(ik_plate_lo.units, args.close_grip), max_vel=args.max_vel * 0.7)
