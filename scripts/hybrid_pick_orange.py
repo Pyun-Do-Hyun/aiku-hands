@@ -179,6 +179,7 @@ def main() -> int:
     ap.add_argument("--desk-z-max", type=float, default=0.056, help="Max allowed orange base Z (m) to reject planar tilt noise")
     ap.add_argument("--tray-radius-m", type=float, default=0.085, help="XY radius around plate center treated as already placed (m)")
     ap.add_argument("--loop", action="store_true", help="Continuously pick all remaining oranges & auto-retry dropped ones")
+    ap.add_argument("--repeat", type=int, default=0, help="Interactive benchmark mode: wait for Enter between N trials")
     ap.add_argument("--max-attempts", type=int, default=10, help="Max pick attempts in --loop mode")
     ap.add_argument("--cube", action="store_true", help="Widen orange/red-orange color thresholds for glossy/stickered cubes")
     ap.add_argument("--live", action="store_true", help="Actually actuate motors (default: dry-run)")
@@ -231,20 +232,32 @@ def main() -> int:
 
     try:
         if args.live:
-            mode_str = f"연속 수거 & 자동 복구 (최대 {args.max_attempts}회)" if args.loop else "1회 파지"
+            if args.repeat > 0:
+                mode_str = f"반복 실험 모드 ({args.repeat}회, 시행마다 Enter)"
+            elif args.loop:
+                mode_str = f"연속 수거 & 자동 복구 (최대 {args.max_attempts}회)"
+            else:
+                mode_str = "1회 파지"
             confirm = input(f"\n⚠️  LIVE 실행 [{mode_str}]: 12V 스위치 손 닿는 곳에 두고 공간 비웠나요? 'yes' 입력: ").strip()
             if confirm != "yes":
                 print("취소되었습니다.")
                 return 0
 
-        max_runs = args.max_attempts if args.loop else 1
+        max_runs = args.repeat if args.repeat > 0 else (args.max_attempts if args.loop else 1)
         for attempt in range(1, max_runs + 1):
-            if args.loop:
+            if args.repeat > 0:
+                ans = input(f"\n================ [반복 {attempt}/{max_runs}] 물체 놓고 [Enter] (종료='q'): ").strip().lower()
+                if ans == "q":
+                    break
+            elif args.loop:
                 print(f"\n================ [시도 {attempt}/{max_runs}] 책상 스캔 중... ================")
 
             # Stage 1: ZED-M 3D detection (+ online markerless A4 tray anchor compensation)
             oranges_cam, tray_now = _detect_oranges_and_tray(cap_front, stereo_cfg, det_cfg)
             if not oranges_cam:
+                if args.repeat > 0:
+                    print("[Stage 1] 물체가 감지되지 않았습니다. 위치 확인 후 다음 시행으로 진행합니다.")
+                    continue
                 if args.loop and attempt > 1:
                     print("[SUCCESS] 책상에 남은 오렌지가 없습니다! 모든 수거 완료!")
                     return 0
@@ -287,6 +300,9 @@ def main() -> int:
                 candidates.append((p_cam, p_base))
 
             if not candidates:
+                if args.repeat > 0:
+                    print(f"[Stage 1] 그릇 바깥에 감지된 물체가 없습니다. 위치 확인 후 다시 시도하세요.")
+                    continue
                 print(f"[SUCCESS] 감지된 모든 오렌지({len(oranges_cam)}개)가 이미 A4 그릇 안에 있습니다! 완료!")
                 return 0
 
