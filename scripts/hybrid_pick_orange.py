@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Track A 3-stage hybrid pick-and-place for SO-101:
+  Stage 1: Front ZED-M shadow-invariant LAB Canny 3D orange detection
+  Stage 2: Hand-Eye transform (cam -> base) + damped least-squares top-down IK
+  Stage 3: Optional wrist-camera visual servoing for final XY centering -> grasp -> place
+
+SAFETY:
+  - Runs in `--dry-run` mode by default (prints targets & IK solutions, moves NOTHING).
+  - `--live` requires typing 'yes', uses slow velocity-limited interpolation
+    (`--max-vel`), clamps joint limits, and disables torque cleanly on Ctrl-C.
+"""
+
+from __future__ import annotations
+
+import sys as _sys
+
+_sys.dont_write_bytecode = True  # repo rule: never create __pycache__
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from aiku_hands.control.hand_eye import HandEyeCalibration
+from aiku_hands.control.so101_kinematics import SO101Kinematics
+from aiku_hands.perception.orange_detector import OrangeDetector
+from aiku_hands.perception.wrist_detector import WristOrangeDetector
+
+JOINT_KEYS = [
+    "shoulder_pan.pos",
+    "shoulder_lift.pos",
+    "elbow_flex.pos",
+    "wrist_flex.pos",
+    "wrist_roll.pos",
+    "gripper.pos",
+]
+
+# Safe folded rest pose (clear of ZED-M view)
+REST_POSE = np.array([27.3, -95.0, 92.0, 65.0, 0.0, 50.0], dtype=np.float64)
+
+
+def _connect_follower(port: str, robot_id: str, live: bool):
+    try:
+        from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
+        cfg = SO101FollowerConfig(port=port, id=robot_id, use_degrees=False)
+        robot = SO101Follower(cfg)
+    except ImportError:
+        from lerobot.robots.so_follower import SOFollower, SOFollowerConfig
+        cfg = SOFollowerConfig(port=port, id=robot_id, use_degrees=False)
+        robot = SOFollower(cfg)
+    robot.connect(calibrate=False)
+    if not live:
+        robot.bus.disable_torque()
+    return robot
+
+
+def _read_joints6(robot) -> np.ndarray:
+    obs = robot.get_observation()
+    return np.array([float(obs[k]) for k in JOINT_KEYS], dtype=np.float64)
+
+
+def _send_joints6(robot, targets_6: np.ndarray) -> None:
+    clamped = targets_6.copy()
+    clamped[:5] = np.clip(clamped[:5], -98.0, 98.0)
+    clamped[5] = np.clip(clamped[5], 0.0, 100.0)
+    action = {k: float(v) for k, v in zip(JOINT_KEYS, clamped)}
+    robot.send_action(action)
+
+
+def _move_smooth(
+    robot,
+    target_6: np.ndarray,
+    max_vel: float = 35.0,
+    ctrl_hz: float = 30.0,
+) -> None:
+    """Linearly interpolate from current joints to `target_6` capped at `max_vel` units/s."""
+    cur = _read_joints6(robot)
+    diff = target_6 - cur
+    max_delta = float(np.max(np.abs(diff)))
+    if max_delta < 0.5:
+        _send_joints6(robot, target_6)
+        return
+    duration = max(max_delta / max_vel, 0.2)
+    steps = max(int(np.ceil(duration * ctrl_hz)), 1)
+    dt = duration / steps
+    for s in range(1, steps + 1):
+        alpha = s / steps
+        cmd = cur + alpha * diff
+        _send_joints6(robot, cmd)
+        time.sleep(dt)
+
+
+def _detect_orange_median(cap: cv2.VideoCapture, detector: OrangeDetector, n_samples: int = 7) -> np.ndarray | None:
+    for _ in range(4):
+        cap.grab()
+    pts = []
+    t0 = time.monotonic()
+    while len(pts) < n_samples and (time.monotonic() - t0) < 4.0:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        dets = detector.detect_stereo(frame)
+        if not dets:
+            continue
+        best = max(dets, key=lambda d: d.radius_px)
+        pts.append([best.x_m, best.y_m, best.z_m])
+    if len(pts) < 3:
+        return None
+    return np.median(np.asarray(pts, dtype=np.float64), axis=0)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Hybrid 3-stage SO-101 orange pick-and-place")
+    ap.add_argument("--calib", required=True, help="Path to hand_eye_zed_so101.json")
+    ap.add_argument(
+        "--front",
+        default="/dev/v4l/by-id/usb-Technologies__Inc._ZED-M-video-index0",
+        help="ZED-M V4L2 device",
+    )
+    ap.add_argument(
+        "--wrist",
+        default="/dev/v4l/by-id/usb-3.0_USB_Camera_3.0_USB_Camera-video-index0",
+        help="Wrist V4L2 device",
+    )
+    ap.add_argument(
+        "--port",
+        default="/dev/serial/by-id/usb-1a86_USB_Single_Serial_5D16071021-if00",
+        help="SO-101 follower serial port",
+    )
+    ap.add_argument("--robot-id", default="so101_follower")
+    ap.add_argument("--pregrasp-dz", type=float, default=0.075, help="Hover height above orange (m)")
+    ap.add_argument("--grasp-dz", type=float, default=0.005, help="Grasp height offset relative to orange center (m)")
+    ap.add_argument("--lift-dz", type=float, default=0.09, help="Lift height after grasp (m)")
+    ap.add_argument("--open-grip", type=float, default=65.0, help="Gripper open command [0..100]")
+    ap.add_argument("--close-grip", type=float, default=12.0, help="Gripper close command [0..100]")
+    ap.add_argument("--max-vel", type=float, default=35.0, help="Max joint speed (units/s)")
+    ap.add_argument("--use-wrist-servo", action="store_true", help="Enable Stage 3 wrist-camera XY refinement")
+    ap.add_argument("--wrist-gain-m", type=float, default=0.025, help="Max XY nudge per wrist servo step (m)")
+    ap.add_argument("--live", action="store_true", help="Actually actuate motors (default: dry-run)")
+    args = ap.parse_args()
+
+    cal = HandEyeCalibration.load(Path(args.calib))
+    kin = SO101Kinematics(use_world_root=False)
+    front_det = OrangeDetector(rotate_180=True, edge_mode="chroma")
+    wrist_det = WristOrangeDetector()
+
+    print(f"[calib] Loaded {args.calib} ({cal.n_points} pts, RMSE={cal.rmse_m*1000:.2f} mm)")
+    if cal.plate_base_m is not None:
+        pb = cal.plate_base_m
+        print(f"[calib] Plate target: ({pb[0]*100:+.2f}, {pb[1]*100:+.2f}, {pb[2]*100:+.2f}) cm")
+
+    cap_front = cv2.VideoCapture(args.front, cv2.CAP_V4L2)
+    cap_front.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap_front.set(cv2.CAP_PROP_FRAME_WIDTH, 2560)
+    cap_front.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap_front.set(cv2.CAP_PROP_FPS, 30)
+    if not cap_front.isOpened():
+        print(f"ERROR: Could not open ZED-M {args.front}")
+        return 1
+
+    cap_wrist = None
+    if args.use_wrist_servo:
+        cap_wrist = cv2.VideoCapture(args.wrist, cv2.CAP_V4L2)
+        cap_wrist.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap_wrist.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap_wrist.set(cv2.CAP_PROP_FPS, 60)
+
+    robot = _connect_follower(args.port, args.robot_id, live=args.live)
+
+    try:
+        # Stage 1: ZED-M 3D detection
+        p_cam = _detect_orange_median(cap_front, front_det)
+        if p_cam is None:
+            print("[Stage 1] 오렌지가 감지되지 않았습니다.")
+            return 1
+        p_base = cal.cam_to_base(p_cam)
+        print(
+            f"[Stage 1] Orange cam=({p_cam[0]*100:+.2f}, {p_cam[1]*100:+.2f}, {p_cam[2]*100:+.2f}) cm "
+            f"-> base=({p_base[0]*100:+.2f}, {p_base[1]*100:+.2f}, {p_base[2]*100:+.2f}) cm"
+        )
+
+        # Stage 2: Solve IK for pre-grasp, grasp, lift, and place
+        cur6 = _read_joints6(robot)
+        pre_pos = p_base + np.array([0.0, 0.0, args.pregrasp_dz])
+        grasp_pos = p_base + np.array([0.0, 0.0, args.grasp_dz])
+        lift_pos = p_base + np.array([0.0, 0.0, args.lift_dz])
+
+        ik_pre = kin.ik_topdown(pre_pos, q_init_units=cur6[:5])
+        ik_grasp = kin.ik_topdown(grasp_pos, q_init_units=ik_pre.units)
+        ik_lift = kin.ik_topdown(lift_pos, q_init_units=ik_grasp.units)
+
+        print(f"[Stage 2] Pre-grasp IK : err={ik_pre.pos_err_m*1000:.2f}mm tilt={ik_pre.tilt_deg:.1f}deg units={np.round(ik_pre.units, 1).tolist()}")
+        print(f"[Stage 2] Grasp IK     : err={ik_grasp.pos_err_m*1000:.2f}mm tilt={ik_grasp.tilt_deg:.1f}deg units={np.round(ik_grasp.units, 1).tolist()}")
+        print(f"[Stage 2] Lift IK      : err={ik_lift.pos_err_m*1000:.2f}mm tilt={ik_lift.tilt_deg:.1f}deg")
+
+        if not (ik_pre.converged and ik_grasp.converged):
+            print("ERROR: IK가 수렴하지 않았습니다 (작업 반경 밖). 안전을 위해 중단합니다.")
+            return 1
+
+        ik_plate_hi = ik_plate_lo = None
+        if cal.plate_base_m is not None:
+            plate_hi = cal.plate_base_m + np.array([0.0, 0.0, args.lift_dz])
+            plate_lo = cal.plate_base_m + np.array([0.0, 0.0, 0.025])
+            ik_plate_hi = kin.ik_topdown(plate_hi, q_init_units=ik_lift.units)
+            ik_plate_lo = kin.ik_topdown(plate_lo, q_init_units=ik_plate_hi.units)
+            print(f"[Stage 2] Plate IK     : hi_err={ik_plate_hi.pos_err_m*1000:.2f}mm lo_err={ik_plate_lo.pos_err_m*1000:.2f}mm")
+
+        if not args.live:
+            print("\n[DRY-RUN] 모터는 움직이지 않았습니다. 실제 구동하려면 --live 옵션을 추가하세요.")
+            return 0
+
+        confirm = input("\n⚠️  LIVE 실행: 12V 스위치 손 닿는 곳에 두고 작업 공간 비웠나요? 'yes' 입력: ").strip()
+        if confirm != "yes":
+            print("취소되었습니다.")
+            return 0
+
+        # Execute sequence
+        print("[LIVE] 1) Pre-grasp 상공 이동 (그리퍼 열기)...")
+        _move_smooth(robot, np.append(ik_pre.units, args.open_grip), max_vel=args.max_vel)
+
+        # Stage 3: Optional wrist-camera visual servoing refinement
+        refined_xy = grasp_pos.copy()
+        if args.use_wrist_servo and cap_wrist is not None and cap_wrist.isOpened():
+            print("[LIVE] 2) Stage 3 손목 카메라 중심 미세 정렬...")
+            for step in range(3):
+                for _ in range(3):
+                    cap_wrist.grab()
+                ok, wframe = cap_wrist.read()
+                if not ok or wframe is None:
+                    break
+                wframe = cv2.rotate(wframe, cv2.ROTATE_180)
+                wdet = wrist_det.detect(wframe)
+                if wdet is None:
+                    print(f"  [wrist step {step+1}] 오렌지 미감지 -> ZED-M 좌표 유지")
+                    break
+                print(f"  [wrist step {step+1}] dx={wdet.dx_norm:+.3f}, dy={wdet.dy_norm:+.3f}, r={wdet.radius_px:.1f}px")
+                if abs(wdet.dx_norm) < 0.06 and abs(wdet.dy_norm) < 0.06:
+                    print("  [wrist] 정중앙 정렬 완료!")
+                    break
+                # Small conservative XY correction in base frame
+                dx_m = float(np.clip(-wdet.dx_norm * args.wrist_gain_m, -0.02, 0.02))
+                dy_m = float(np.clip(-wdet.dy_norm * args.wrist_gain_m, -0.02, 0.02))
+                refined_xy[0] += dy_m
+                refined_xy[1] += dx_m
+                ik_ref = kin.ik_topdown(
+                    np.array([refined_xy[0], refined_xy[1], pre_pos[2]]),
+                    q_init_units=_read_joints6(robot)[:5],
+                )
+                if ik_ref.converged:
+                    _move_smooth(robot, np.append(ik_ref.units, args.open_grip), max_vel=args.max_vel * 0.7)
+            ik_grasp = kin.ik_topdown(refined_xy, q_init_units=_read_joints6(robot)[:5])
+
+        print("[LIVE] 3) 수직 하강...")
+        _move_smooth(robot, np.append(ik_grasp.units, args.open_grip), max_vel=args.max_vel * 0.6)
+
+        print("[LIVE] 4) 그리퍼 닫기 (파지)...")
+        _move_smooth(robot, np.append(ik_grasp.units, args.close_grip), max_vel=args.max_vel)
+        time.sleep(0.3)
+
+        print("[LIVE] 5) 수직 상승...")
+        _move_smooth(robot, np.append(ik_lift.units, args.close_grip), max_vel=args.max_vel)
+
+        if ik_plate_hi is not None and ik_plate_lo is not None and ik_plate_hi.converged and ik_plate_lo.converged:
+            print("[LIVE] 6) 그릇 위로 이동 -> 내려놓기...")
+            _move_smooth(robot, np.append(ik_plate_hi.units, args.close_grip), max_vel=args.max_vel)
+            _move_smooth(robot, np.append(ik_plate_lo.units, args.close_grip), max_vel=args.max_vel * 0.7)
+            _move_smooth(robot, np.append(ik_plate_lo.units, args.open_grip), max_vel=args.max_vel)
+            time.sleep(0.25)
+            _move_smooth(robot, np.append(ik_plate_hi.units, args.open_grip), max_vel=args.max_vel)
+
+        print("[LIVE] 7) 초기 대기 자세로 복귀...")
+        _move_smooth(robot, REST_POSE, max_vel=args.max_vel)
+        print("[DONE] 사이클 완료!")
+        return 0
+    finally:
+        cap_front.release()
+        if cap_wrist is not None:
+            cap_wrist.release()
+        robot.disconnect()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
