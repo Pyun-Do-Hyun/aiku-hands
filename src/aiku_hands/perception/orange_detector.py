@@ -145,6 +145,20 @@ def _normalize_illumination(bgr: np.ndarray, cfg: DetectorConfig) -> tuple[np.nd
 
 
 def _orange_mask(hsv_eq: np.ndarray, lab_eq: np.ndarray, cfg: DetectorConfig) -> np.ndarray:
+    if cfg.hsv_h_min == 0 and cfg.hsv_h_max >= 179:
+        # Color-agnostic high-saturation mode (e.g. multi-color cube on dark desk):
+        # fuse 3x3 Rubik's grid lines with close FIRST, then remove tiny specks with open.
+        mask = cv2.inRange(
+            hsv_eq,
+            np.array([0, cfg.hsv_s_min, cfg.hsv_v_min], dtype=np.uint8),
+            np.array([179, 255, 255], dtype=np.uint8),
+        )
+        k_close = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13))
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k_close)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, k_open)
+        return mask
+
     hsv_mask = cv2.inRange(
         hsv_eq,
         np.array([cfg.hsv_h_min, cfg.hsv_s_min, cfg.hsv_v_min], dtype=np.uint8),

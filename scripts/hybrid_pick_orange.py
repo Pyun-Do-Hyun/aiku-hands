@@ -188,16 +188,16 @@ def main() -> int:
     kin = SO101Kinematics(use_world_root=False)
     stereo_cfg = ZedStereoConfig(rotate_deg=180)
     if args.cube:
+        # Color-agnostic high-saturation mode: detects ANY colored cube face
+        # (orange/yellow/red/green/blue) on the black desk & fuses 3x3 sticker gaps.
         det_cfg = DetectorConfig(
             edge_mode="chroma",
             hsv_h_min=0,
-            hsv_h_max=32,
-            hsv_s_min=55,
-            hsv_v_min=35,
-            lab_a_min=132,
-            lab_b_min=134,
-            min_area_px=120.0,
-            min_circularity=0.30,
+            hsv_h_max=179,
+            hsv_s_min=95,
+            hsv_v_min=55,
+            min_area_px=220.0,
+            min_circularity=0.35,
         )
     else:
         det_cfg = DetectorConfig(edge_mode="chroma")
@@ -266,11 +266,15 @@ def main() -> int:
             for p_cam in oranges_cam:
                 p_cam_used = t_comp.cam_to_base(p_cam) if t_comp is not None else p_cam
                 p_base = cal.cam_to_base(p_cam_used).copy()
-                # Clamp Z to physical desk-orange height to eliminate planar tray-anchor tilt amplification
+                # Reject out-of-desk height outliers (e.g. floor/chair far below desk) before clamping
                 z_raw = float(p_base[2])
+                if not (-0.04 <= z_raw <= 0.16):
+                    print(f"  [Skip] 책상 높이 밖 오탐 제외 (Z={z_raw*100:+.1f}cm)")
+                    continue
+                # Clamp Z to physical desk-object height to eliminate planar tray-anchor tilt amplification
                 p_base[2] = float(np.clip(z_raw, args.desk_z_min, args.desk_z_max))
                 if abs(p_base[2] - z_raw) > 0.002:
-                    print(f"  [Z-Clamp] 오렌지 Z 보정: {z_raw*100:+.2f}cm -> {p_base[2]*100:+.2f}cm")
+                    print(f"  [Z-Clamp] Z 보정: {z_raw*100:+.2f}cm -> {p_base[2]*100:+.2f}cm")
                 # Ignore detections outside the robot's reachable desk workspace
                 if not (-0.25 <= p_base[0] <= 0.25 and -0.36 <= p_base[1] <= -0.08):
                     print(f"  [Skip] 작업 공간 밖 물체 제외: base=({p_base[0]*100:+.1f}, {p_base[1]*100:+.1f}) cm")
