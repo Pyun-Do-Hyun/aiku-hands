@@ -116,6 +116,7 @@ def _detect_orange_median(
         if not ok or frame is None:
             continue
         dets, _ = detect_oranges_stereo_3d(frame, stereo_cfg=stereo_cfg, det_cfg=det_cfg)
+        dets = [d for d in dets if 0.25 <= d.z_m <= 1.05]
         if not dets:
             continue
         best = max(dets, key=lambda d: d.left.radius_px)
@@ -167,10 +168,13 @@ def main() -> int:
         print(f"[calib] Plate target: ({pb[0]*100:+.2f}, {pb[1]*100:+.2f}, {pb[2]*100:+.2f}) cm")
 
     cap_front = cv2.VideoCapture(args.front, cv2.CAP_V4L2)
-    cap_front.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap_front.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
     cap_front.set(cv2.CAP_PROP_FRAME_WIDTH, 2560)
     cap_front.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     cap_front.set(cv2.CAP_PROP_FPS, 30)
+    for _ in range(6):
+        cap_front.read()
+        time.sleep(0.03)
     if not cap_front.isOpened():
         print(f"ERROR: Could not open ZED-M {args.front}")
         return 1

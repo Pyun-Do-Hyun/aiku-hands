@@ -99,6 +99,8 @@ def _measure_orange_cam(
         if not ok or frame is None:
             continue
         dets, _ = detect_oranges_stereo_3d(frame, stereo_cfg=stereo_cfg, det_cfg=det_cfg)
+        # Filter to realistic overhead desk depth (25 cm .. 105 cm)
+        dets = [d for d in dets if 0.25 <= d.z_m <= 1.05]
         if not dets:
             continue
         # Pick the highest-confidence / largest orange
@@ -114,6 +116,9 @@ def _measure_orange_cam(
         f"X={med[0]*100:+.2f}cm Y={med[1]*100:+.2f}cm Z={med[2]*100:+.2f}cm "
         f"(std={std_mm[0]:.1f},{std_mm[1]:.1f},{std_mm[2]:.1f}mm)"
     )
+    if float(np.max(std_mm)) > 15.0:
+        print("  [WARN] 측정 흔들림이 큽니다 (std > 15mm)! 화면에 다른 주황색 물체나 손이 없는지 확인 후 다시 시도하세요.")
+        return None
     return med
 
 
@@ -143,13 +148,18 @@ def main() -> int:
 
     print(f"[init] Opening ZED-M camera: {args.front}")
     cap = cv2.VideoCapture(args.front, cv2.CAP_V4L2)
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 2560)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     cap.set(cv2.CAP_PROP_FPS, 30)
     if not cap.isOpened():
         print(f"ERROR: Could not open camera {args.front}")
         return 1
+    for _ in range(8):
+        ok, _f = cap.read()
+        time.sleep(0.03)
+    if ok and _f is not None:
+        print(f"[init] ZED-M stream shape: {_f.shape}")
 
     print(f"[init] Connecting SO-101 follower (torque OFF): {args.port}")
     robot = _connect_follower(args.port, args.robot_id)
