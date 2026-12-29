@@ -99,6 +99,7 @@ class SO101Kinematics:
         topdown_weight: float,
         roll_target_rad: float,
         roll_weight: float,
+        align_yaw_weight: float = 0.0,
         eps: float = 1e-5,
     ) -> tuple[np.ndarray, np.ndarray]:
         pos, R = self.fk_rad(q_rad)
@@ -107,7 +108,12 @@ class SO101Kinematics:
         z_axis = R[:, 2]
         r_pos = pos - target_pos
         r_ori = topdown_weight * np.array([z_axis[0], z_axis[1], z_axis[2] - 1.0], dtype=np.float64)
-        r_roll = roll_weight * np.array([q_rad[4] - roll_target_rad], dtype=np.float64)
+        if align_yaw_weight > 0.0:
+            # Keep gripper jaw X-axis aligned with base +X ([1, 0, 0]) regardless of shoulder_pan
+            x_axis = R[:, 0]
+            r_roll = align_yaw_weight * np.array([x_axis[1]], dtype=np.float64)
+        else:
+            r_roll = roll_weight * np.array([q_rad[4] - roll_target_rad], dtype=np.float64)
         r0 = np.concatenate([r_pos, r_ori, r_roll])
 
         J = np.zeros((len(r0), 5), dtype=np.float64)
@@ -116,10 +122,14 @@ class SO101Kinematics:
             qp[j] += eps
             pos_p, R_p = self.fk_rad(qp)
             zp = R_p[:, 2]
+            if align_yaw_weight > 0.0:
+                r_roll_p = align_yaw_weight * np.array([R_p[1, 0]], dtype=np.float64)
+            else:
+                r_roll_p = roll_weight * np.array([qp[4] - roll_target_rad], dtype=np.float64)
             rp = np.concatenate([
                 pos_p - target_pos,
                 topdown_weight * np.array([zp[0], zp[1], zp[2] - 1.0], dtype=np.float64),
-                roll_weight * np.array([qp[4] - roll_target_rad], dtype=np.float64),
+                r_roll_p,
             ])
             J[:, j] = (rp - r0) / eps
         return r0, J
@@ -131,6 +141,7 @@ class SO101Kinematics:
         topdown_weight: float = 0.06,
         wrist_roll_units: float = 0.0,
         roll_weight: float = 0.02,
+        align_yaw: bool = False,
         damping: float = 1e-2,
         max_iter: int = 80,
         pos_tol_m: float = 1.5e-3,
@@ -158,6 +169,7 @@ class SO101Kinematics:
             np.clip(self.units_to_rad(np.array([-30.0, -10.0, 30.0, 55.0, wrist_roll_units])), q_lo, q_hi),
         ])
 
+        yaw_w = 0.04 if align_yaw else 0.0
         best: IKResult | None = None
         for seed in seeds:
             q = seed.copy()
@@ -165,7 +177,7 @@ class SO101Kinematics:
             iters = 0
             for it in range(1, max_iter + 1):
                 iters = it
-                r, J = self._residual_and_jacobian(q, target, topdown_weight, roll_target_rad, roll_weight)
+                r, J = self._residual_and_jacobian(q, target, topdown_weight, roll_target_rad, roll_weight, yaw_w)
                 pos_err = float(np.linalg.norm(r[:3]))
                 if pos_err < pos_tol_m and it >= 8:
                     break
@@ -178,7 +190,7 @@ class SO101Kinematics:
                 if max_step > 0.35:
                     dq *= 0.35 / max_step
                 q_new = np.clip(q + dq, q_lo, q_hi)
-                r_new, _ = self._residual_and_jacobian(q_new, target, topdown_weight, roll_target_rad, roll_weight)
+                r_new, _ = self._residual_and_jacobian(q_new, target, topdown_weight, roll_target_rad, roll_weight, yaw_w)
                 if float(np.dot(r_new, r_new)) < float(np.dot(r, r)):
                     q = q_new
                     lam = max(lam * 0.7, 1e-4)
