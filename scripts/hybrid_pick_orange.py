@@ -30,7 +30,11 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from aiku_hands.control.hand_eye import HandEyeCalibration
 from aiku_hands.control.so101_kinematics import SO101Kinematics
-from aiku_hands.perception.orange_detector import OrangeDetector
+from aiku_hands.perception.orange_detector import (
+    DetectorConfig,
+    ZedStereoConfig,
+    detect_oranges_stereo_3d,
+)
 from aiku_hands.perception.wrist_detector import WristOrangeDetector
 
 JOINT_KEYS = [
@@ -97,7 +101,12 @@ def _move_smooth(
         time.sleep(dt)
 
 
-def _detect_orange_median(cap: cv2.VideoCapture, detector: OrangeDetector, n_samples: int = 7) -> np.ndarray | None:
+def _detect_orange_median(
+    cap: cv2.VideoCapture,
+    stereo_cfg: ZedStereoConfig,
+    det_cfg: DetectorConfig,
+    n_samples: int = 7,
+) -> np.ndarray | None:
     for _ in range(4):
         cap.grab()
     pts = []
@@ -106,10 +115,10 @@ def _detect_orange_median(cap: cv2.VideoCapture, detector: OrangeDetector, n_sam
         ok, frame = cap.read()
         if not ok or frame is None:
             continue
-        dets = detector.detect_stereo(frame)
+        dets, _ = detect_oranges_stereo_3d(frame, stereo_cfg=stereo_cfg, det_cfg=det_cfg)
         if not dets:
             continue
-        best = max(dets, key=lambda d: d.radius_px)
+        best = max(dets, key=lambda d: d.left.radius_px)
         pts.append([best.x_m, best.y_m, best.z_m])
     if len(pts) < 3:
         return None
@@ -148,7 +157,8 @@ def main() -> int:
 
     cal = HandEyeCalibration.load(Path(args.calib))
     kin = SO101Kinematics(use_world_root=False)
-    front_det = OrangeDetector(rotate_180=True, edge_mode="chroma")
+    stereo_cfg = ZedStereoConfig(rotate_deg=180)
+    det_cfg = DetectorConfig(edge_mode="chroma")
     wrist_det = WristOrangeDetector()
 
     print(f"[calib] Loaded {args.calib} ({cal.n_points} pts, RMSE={cal.rmse_m*1000:.2f} mm)")
@@ -176,7 +186,7 @@ def main() -> int:
 
     try:
         # Stage 1: ZED-M 3D detection
-        p_cam = _detect_orange_median(cap_front, front_det)
+        p_cam = _detect_orange_median(cap_front, stereo_cfg, det_cfg)
         if p_cam is None:
             print("[Stage 1] 오렌지가 감지되지 않았습니다.")
             return 1

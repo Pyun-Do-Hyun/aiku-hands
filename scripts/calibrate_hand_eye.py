@@ -34,7 +34,11 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from aiku_hands.control.hand_eye import fit_rigid_transform
 from aiku_hands.control.so101_kinematics import SO101Kinematics
-from aiku_hands.perception.orange_detector import OrangeDetector
+from aiku_hands.perception.orange_detector import (
+    DetectorConfig,
+    ZedStereoConfig,
+    detect_oranges_stereo_3d,
+)
 
 JOINT_KEYS = [
     "shoulder_pan.pos",
@@ -79,7 +83,8 @@ def _read_arm_units(robot) -> np.ndarray:
 
 def _measure_orange_cam(
     cap: cv2.VideoCapture,
-    detector: OrangeDetector,
+    stereo_cfg: ZedStereoConfig,
+    det_cfg: DetectorConfig,
     n_samples: int = 10,
     timeout_s: float = 5.0,
 ) -> np.ndarray | None:
@@ -93,11 +98,11 @@ def _measure_orange_cam(
         ok, frame = cap.read()
         if not ok or frame is None:
             continue
-        dets = detector.detect_stereo(frame)
+        dets, _ = detect_oranges_stereo_3d(frame, stereo_cfg=stereo_cfg, det_cfg=det_cfg)
         if not dets:
             continue
         # Pick the highest-confidence / largest orange
-        best = max(dets, key=lambda d: d.radius_px)
+        best = max(dets, key=lambda d: d.left.radius_px)
         pts.append(np.array([best.x_m, best.y_m, best.z_m], dtype=np.float64))
     if len(pts) < max(3, n_samples // 2):
         return None
@@ -133,7 +138,8 @@ def main() -> int:
     args = ap.parse_args()
 
     kin = SO101Kinematics(use_world_root=False)
-    detector = OrangeDetector(rotate_180=args.rotate180, edge_mode="chroma")
+    stereo_cfg = ZedStereoConfig(rotate_deg=180 if args.rotate180 else 0)
+    det_cfg = DetectorConfig(edge_mode="chroma")
 
     print(f"[init] Opening ZED-M camera: {args.front}")
     cap = cv2.VideoCapture(args.front, cv2.CAP_V4L2)
@@ -168,7 +174,7 @@ def main() -> int:
                 i -= 1
                 continue
 
-            p_cam = _measure_orange_cam(cap, detector, n_samples=args.samples)
+            p_cam = _measure_orange_cam(cap, stereo_cfg, det_cfg, n_samples=args.samples)
             if p_cam is None:
                 print("  [WARN] 오렌지 감지 실패! 오렌지가 화면 안에 잘 보이는지 확인 후 다시 시도하세요.")
                 continue
