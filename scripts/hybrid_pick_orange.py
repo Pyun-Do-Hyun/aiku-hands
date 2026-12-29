@@ -271,23 +271,43 @@ def main() -> int:
                     break
                 wframe = cv2.rotate(wframe, cv2.ROTATE_180)
                 wdet = wrist_det.detect(wframe)
+                if step == 0:
+                    dbg = wframe.copy()
+                    h_w, w_w = dbg.shape[:2]
+                    cv2.drawMarker(
+                        dbg,
+                        (int(w_w * wrist_det.target_cx_frac), int(h_w * wrist_det.target_cy_frac)),
+                        (0, 255, 0),
+                        cv2.MARKER_CROSS,
+                        24,
+                        2,
+                    )
+                    if wdet is not None:
+                        cv2.circle(dbg, (int(wdet.cx), int(wdet.cy)), int(wdet.radius_px), (0, 0, 255), 2)
+                    cv2.imwrite("/tmp/wrist_step1.jpg", dbg)
                 if wdet is None:
                     print(f"  [wrist step {step+1}] 오렌지 미감지 -> ZED-M 좌표 유지")
                     break
-                print(f"  [wrist step {step+1}] dx={wdet.dx_norm:+.3f}, dy={wdet.dy_norm:+.3f}, r={wdet.radius_px:.1f}px")
+                print(f"  [wrist step {step+1}] cx={wdet.cx:.1f} cy={wdet.cy:.1f} dx={wdet.dx_norm:+.3f}, dy={wdet.dy_norm:+.3f}, r={wdet.radius_px:.1f}px")
+                # Ignore detections touching the extreme frame edge (likely wrong object / background)
+                if abs(wdet.dx_norm) > 0.85 or abs(wdet.dy_norm) > 0.85:
+                    print("  [wrist] 프레임 끝단 감지(배경/오탐 가능) -> ZED-M 좌표 유지")
+                    break
                 if abs(wdet.dx_norm) < 0.06 and abs(wdet.dy_norm) < 0.06:
                     print("  [wrist] 정중앙 정렬 완료!")
                     break
-                # Small conservative XY correction in base frame
-                dx_m = float(np.clip(-wdet.dx_norm * args.wrist_gain_m, -0.02, 0.02))
-                dy_m = float(np.clip(-wdet.dy_norm * args.wrist_gain_m, -0.02, 0.02))
-                refined_xy[0] += dy_m
-                refined_xy[1] += dx_m
+                # Map wrist image axes (horizontal -> base X, vertical -> base Y) rotated by shoulder_pan
+                pan_rad = float(kin.units_to_rad(_read_joints6(robot)[:5])[0])
+                local_x = float(np.clip(-wdet.dx_norm * args.wrist_gain_m, -0.02, 0.02))
+                local_y = float(np.clip(-wdet.dy_norm * args.wrist_gain_m, -0.02, 0.02))
+                c_p, s_p = float(np.cos(pan_rad)), float(np.sin(pan_rad))
+                refined_xy[0] += c_p * local_x - s_p * local_y
+                refined_xy[1] += s_p * local_x + c_p * local_y
                 ik_ref = kin.ik_topdown(
                     np.array([refined_xy[0], refined_xy[1], pre_pos[2]]),
                     q_init_units=_read_joints6(robot)[:5],
                 )
-                if ik_ref.converged:
+                if ik_ref.pos_err_m < 0.025:
                     _move_smooth(robot, np.append(ik_ref.units, args.open_grip), max_vel=args.max_vel * 0.7)
             ik_grasp = kin.ik_topdown(refined_xy, q_init_units=_read_joints6(robot)[:5])
 
