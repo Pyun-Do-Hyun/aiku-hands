@@ -25,6 +25,7 @@ class HandEyeCalibration:
     n_points: int
     mode: str = "affine"                    # "affine" (unrectified stereo) or "rigid" (Kabsch SVD)
     plate_base_m: np.ndarray | None = None  # Optional saved drop target in robot base frame (m)
+    tray_corners_cam_m: np.ndarray | None = None  # Optional (4, 3) reference A4 tray corners in cam frame (m)
     created_at: str = ""
 
     def cam_to_base(self, p_cam: np.ndarray) -> np.ndarray:
@@ -50,6 +51,7 @@ class HandEyeCalibration:
             "per_point_err_m": [float(e) for e in self.per_point_err_m],
             "n_points": int(self.n_points),
             "plate_base_m": None if self.plate_base_m is None else self.plate_base_m.tolist(),
+            "tray_corners_cam_m": None if self.tray_corners_cam_m is None else self.tray_corners_cam_m.tolist(),
             "created_at": self.created_at or datetime.now(timezone.utc).isoformat(),
         }
         p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -58,6 +60,7 @@ class HandEyeCalibration:
     def load(cls, path: Path) -> "HandEyeCalibration":
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         plate = d.get("plate_base_m")
+        tray = d.get("tray_corners_cam_m")
         return cls(
             R=np.asarray(d["R"], dtype=np.float64),
             t=np.asarray(d["t"], dtype=np.float64),
@@ -67,6 +70,7 @@ class HandEyeCalibration:
             n_points=int(d["n_points"]),
             mode=str(d.get("mode", "rigid")),
             plate_base_m=None if plate is None else np.asarray(plate, dtype=np.float64),
+            tray_corners_cam_m=None if tray is None else np.asarray(tray, dtype=np.float64),
             created_at=str(d.get("created_at", "")),
         )
 

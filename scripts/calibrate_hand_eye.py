@@ -39,6 +39,7 @@ from aiku_hands.perception.orange_detector import (
     ZedStereoConfig,
     detect_oranges_stereo_3d,
 )
+from aiku_hands.perception.tray_detector import detect_tray_corners_3d
 
 JOINT_KEYS = [
     "shoulder_pan.pos",
@@ -120,6 +121,29 @@ def _measure_orange_cam(
         print("  [WARN] 측정 흔들림이 큽니다 (std > 15mm)! 화면에 다른 주황색 물체나 손이 없는지 확인 후 다시 시도하세요.")
         return None
     return med
+
+
+def _measure_tray_cam(
+    cap: cv2.VideoCapture,
+    stereo_cfg: ZedStereoConfig,
+    n_samples: int = 8,
+    timeout_s: float = 4.0,
+) -> np.ndarray | None:
+    """Average `n_samples` stereo detections of the fixed white A4 tray's 4 corners (4, 3)."""
+    samples: list[np.ndarray] = []
+    t0 = time.monotonic()
+    for _ in range(4):
+        cap.grab()
+    while len(samples) < n_samples and (time.monotonic() - t0) < timeout_s:
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        corners = detect_tray_corners_3d(frame, stereo_cfg=stereo_cfg)
+        if corners is not None:
+            samples.append(corners)
+    if len(samples) < 3:
+        return None
+    return np.median(np.asarray(samples, dtype=np.float64), axis=0)
 
 
 def main() -> int:
@@ -221,6 +245,14 @@ def main() -> int:
         for idx, err in enumerate(cal.per_point_err_m):
             flag = "  <-- 오차 큼!" if err > 0.015 else ""
             print(f"  점 #{idx+1}: {err*1000:.2f} mm{flag}")
+
+        # Capture fixed A4 paper tray as a markerless 3D camera-pose anchor
+        tray_ref = _measure_tray_cam(cap, stereo_cfg)
+        if tray_ref is not None:
+            cal.tray_corners_cam_m = tray_ref
+            print(f"  [그릇 앵커 저장] A4 그릇 4개 모서리 3D 기준점 저장 완료! (카메라 돌아가도 자동 보정 가능)")
+        else:
+            print("  [WARN] A4 그릇 4개 모서리를 찾지 못했습니다 (화면에 흰 그릇 전체가 보이는지 확인).")
 
         # Optional: record A4 tray (plate) drop position
         ans = input("\n[선택] A4 종이 그릇(목표 지점) 위치도 함께 저장할까요? 그릇 중앙 위로 그리퍼를 가져다 두고 [Enter] (건너뛰기='n'): ").strip().lower()

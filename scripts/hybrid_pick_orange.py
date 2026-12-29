@@ -28,13 +28,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from aiku_hands.control.hand_eye import HandEyeCalibration
+from aiku_hands.control.hand_eye import HandEyeCalibration, fit_rigid_transform
 from aiku_hands.control.so101_kinematics import SO101Kinematics
 from aiku_hands.perception.orange_detector import (
     DetectorConfig,
     ZedStereoConfig,
     detect_oranges_stereo_3d,
 )
+from aiku_hands.perception.tray_detector import detect_tray_corners_3d
 from aiku_hands.perception.wrist_detector import WristOrangeDetector
 
 JOINT_KEYS = [
@@ -101,15 +102,16 @@ def _move_smooth(
         time.sleep(dt)
 
 
-def _detect_orange_median(
+def _detect_orange_and_tray_median(
     cap: cv2.VideoCapture,
     stereo_cfg: ZedStereoConfig,
     det_cfg: DetectorConfig,
     n_samples: int = 7,
-) -> np.ndarray | None:
+) -> tuple[np.ndarray | None, np.ndarray | None]:
     for _ in range(4):
         cap.grab()
     pts = []
+    trays = []
     t0 = time.monotonic()
     while len(pts) < n_samples and (time.monotonic() - t0) < 4.0:
         ok, frame = cap.read()
@@ -117,13 +119,15 @@ def _detect_orange_median(
             continue
         dets, _ = detect_oranges_stereo_3d(frame, stereo_cfg=stereo_cfg, det_cfg=det_cfg)
         dets = [d for d in dets if 0.25 <= d.z_m <= 1.05]
-        if not dets:
-            continue
-        best = max(dets, key=lambda d: d.left.radius_px)
-        pts.append([best.x_m, best.y_m, best.z_m])
-    if len(pts) < 3:
-        return None
-    return np.median(np.asarray(pts, dtype=np.float64), axis=0)
+        if dets:
+            best = max(dets, key=lambda d: d.left.radius_px)
+            pts.append([best.x_m, best.y_m, best.z_m])
+        tc = detect_tray_corners_3d(frame, stereo_cfg=stereo_cfg)
+        if tc is not None:
+            trays.append(tc)
+    orange_med = np.median(np.asarray(pts, dtype=np.float64), axis=0) if len(pts) >= 3 else None
+    tray_med = np.median(np.asarray(trays, dtype=np.float64), axis=0) if len(trays) >= 3 else None
+    return orange_med, tray_med
 
 
 def main() -> int:
@@ -153,6 +157,8 @@ def main() -> int:
     ap.add_argument("--max-vel", type=float, default=35.0, help="Max joint speed (units/s)")
     ap.add_argument("--use-wrist-servo", action="store_true", help="Enable Stage 3 wrist-camera XY refinement")
     ap.add_argument("--wrist-gain-m", type=float, default=0.025, help="Max XY nudge per wrist servo step (m)")
+    ap.add_argument("--track-tray", action="store_true", default=True, help="Auto-compensate camera movement using A4 tray anchor")
+    ap.add_argument("--no-track-tray", action="store_false", dest="track_tray")
     ap.add_argument("--live", action="store_true", help="Actually actuate motors (default: dry-run)")
     args = ap.parse_args()
 
@@ -189,12 +195,26 @@ def main() -> int:
     robot = _connect_follower(args.port, args.robot_id, live=args.live)
 
     try:
-        # Stage 1: ZED-M 3D detection
-        p_cam = _detect_orange_median(cap_front, stereo_cfg, det_cfg)
+        # Stage 1: ZED-M 3D detection (+ online markerless A4 tray anchor compensation)
+        p_cam, tray_now = _detect_orange_and_tray_median(cap_front, stereo_cfg, det_cfg)
         if p_cam is None:
             print("[Stage 1] 오렌지가 감지되지 않았습니다.")
             return 1
-        p_base = cal.cam_to_base(p_cam)
+        p_cam_used = p_cam
+        if args.track_tray and cal.tray_corners_cam_m is not None and tray_now is not None:
+            t_comp = fit_rigid_transform(tray_now, cal.tray_corners_cam_m)
+            # Only apply if tray shape matched cleanly (RMSE < 18mm)
+            if t_comp.rmse_m < 0.018:
+                p_cam_used = t_comp.cam_to_base(p_cam)
+                delta_cm = float(np.linalg.norm(p_cam_used - p_cam) * 100.0)
+                angle_deg = float(np.rad2deg(np.arccos(np.clip((np.trace(t_comp.R) - 1.0) / 2.0, -1.0, 1.0))))
+                print(
+                    f"[TrayAnchor] A4 그릇 기준 실시간 카메라 보정 적용! "
+                    f"(회전 Δ={angle_deg:.1f}°, 좌표 보정={delta_cm:.2f}cm, fit_rmse={t_comp.rmse_m*1000:.1f}mm)"
+                )
+            else:
+                print(f"[TrayAnchor] WARN: 그릇 매칭 오차 큼 ({t_comp.rmse_m*1000:.1f}mm) -> 기본 캘리브레이션 사용")
+        p_base = cal.cam_to_base(p_cam_used)
         print(
             f"[Stage 1] Orange cam=({p_cam[0]*100:+.2f}, {p_cam[1]*100:+.2f}, {p_cam[2]*100:+.2f}) cm "
             f"-> base=({p_base[0]*100:+.2f}, {p_base[1]*100:+.2f}, {p_base[2]*100:+.2f}) cm"
